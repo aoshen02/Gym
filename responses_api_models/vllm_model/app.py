@@ -565,6 +565,7 @@ class VLLMModel(SimpleResponsesAPIModel):
             return await self._chat_completions_via_completions_api(request, body)
 
         body_dict = body.model_dump(exclude_unset=True)
+        body_dict.setdefault("user", request.session[SESSION_ID_KEY])
         body_dict = self._preprocess_chat_completion_create_params(request, body_dict)
 
         client = self._resolve_client(request)

@@ -1670,6 +1670,13 @@ class TestApp:
         data = response_2_2.json()
         assert data["output"][0]["content"][0]["text"] == "2"
 
+        client_1_users = [call.kwargs["user"] for call in mock_method_1.call_args_list]
+        client_2_users = [call.kwargs["user"] for call in mock_method_2.call_args_list]
+        assert client_1_users[0] == client_1_users[2]
+        assert client_1_users[1] == client_1_users[3]
+        assert client_1_users[0] != client_1_users[1]
+        assert client_2_users[0] == client_2_users[1]
+
     def test_responses_reasoning_parser(self, monkeypatch: MonkeyPatch):
         server = self._setup_server(monkeypatch)
         server.config.uses_reasoning_parser = True
