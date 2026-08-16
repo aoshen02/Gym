@@ -1,0 +1,8 @@
+codex_replay_agent:
+  responses_api_agents:
+    codex_replay_agent:
+      entrypoint: app.py
+      max_turns: 100
+      model_server:
+        type: responses_api_models
+        name: policy_model
