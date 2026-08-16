@@ -25,6 +25,7 @@ import shlex
 import shutil
 import signal
 import sys
+import textwrap
 import time
 import uuid
 from asyncio import Semaphore
@@ -1543,6 +1544,62 @@ class OpenHandsHarnessProcessor(BaseDatasetHarnessProcessor):
         new_commit = _git("rev-parse", "HEAD")
         print(f"OpenHands now at commit {new_commit[:12]} (target={target})", flush=True)
 
+    @staticmethod
+    def _patch_openhands_swe_no_copy(openhands_dir: Path) -> None:
+        """Symlink /testbed instead of copying it, when NEMO_GYM_SWE_NO_COPY=1.
+
+        The recursive copy is the slow part of initialize_runtime, and the
+        container's writable layer is RAM-backed, so with several concurrent
+        sandboxes it is also the memory cost that matters.
+        """
+        if os.environ.get("NEMO_GYM_SWE_NO_COPY") != "1":
+            return
+
+        entry_script = (
+            openhands_dir
+            / "evaluation/benchmarks/swe_bench/scripts/setup/instance_swe_entry.sh"
+        )
+        # Restore before patching. `_sync_openhands_to_config_commit` only resets
+        # the tree when the checkout is at the wrong commit, so a tree already
+        # carrying an older revision of this rewrite would otherwise match
+        # neither `old` nor `new` and raise below.
+        subprocess_run(
+            ["git", "checkout", "--", str(entry_script.relative_to(openhands_dir))],
+            cwd=openhands_dir,
+            capture_output=True,
+        )
+        script = entry_script.read_text()
+
+        # The upstream block is reused verbatim as the else branch, so the
+        # default path cannot drift from it. Guarding on the whole block rather
+        # than the `cp -al` line alone is deliberate: the preceding `rm -rf` is
+        # `-d`-guarded, which follows a symlink to a directory and would delete
+        # the link this patch just created.
+        old = """# Remove existing workspace if present
+if [ -d /workspace/$WORKSPACE_NAME ]; then
+    rm -rf /workspace/$WORKSPACE_NAME
+fi
+
+# Use cp with hard links (-al) for near-instant copy
+# Falls back to regular copy if hard links fail (different filesystems)
+if ! cp -al /testbed /workspace/$WORKSPACE_NAME 2>/dev/null; then
+    echo "Hard link copy failed, falling back to regular copy..."
+    cp -r /testbed /workspace/$WORKSPACE_NAME
+fi
+"""
+        new = (
+            'if [ "${NEMO_GYM_SWE_NO_COPY:-0}" = "1" ]; then\n'
+            "    rm -rf /workspace/$WORKSPACE_NAME\n"
+            "    ln -s /testbed /workspace/$WORKSPACE_NAME\n"
+            "else\n"
+            + textwrap.indent(old, "    ")
+            + "fi\n"
+        )
+        if old in script:
+            entry_script.write_text(script.replace(old, new, 1))
+        elif new not in script:
+            raise RuntimeError(f"Unexpected OpenHands SWE entry script: {entry_script}")
+
     def setup(self) -> Path:
         setup_dir = self.parent_dir / "swe_openhands_setup"
 
@@ -1553,6 +1610,7 @@ class OpenHandsHarnessProcessor(BaseDatasetHarnessProcessor):
             if openhands_dir.exists() and Path(openhands_dir / ".venv" / "bin" / "python").exists():
                 print(f"OpenHands already set up at {setup_dir}", flush=True)
                 self._sync_openhands_to_config_commit(openhands_dir)
+                self._patch_openhands_swe_no_copy(openhands_dir)
                 return setup_dir
 
             print(f"Setting up OpenHands environment at {setup_dir}...", flush=True)
@@ -1567,6 +1625,8 @@ AGENT_FRAMEWORK_REPO={self.config.agent_framework_repo} \\
 AGENT_FRAMEWORK_COMMIT={self.config.agent_framework_commit} \\
     {script_fpath}"""
             self._run_setup_command(command)
+
+            self._patch_openhands_swe_no_copy(openhands_dir)
 
             return setup_dir
 
@@ -3325,6 +3385,8 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
         # vars and stay unfixable from outside.
         env_args += "--env CHROME_BIN=/tmp/chrome-wrapper.sh "
         env_args += "--env CHROMIUM_BIN=/tmp/chrome-wrapper.sh "
+        if os.environ.get("NEMO_GYM_SWE_NO_COPY") == "1":
+            env_args += "--env NEMO_GYM_SWE_NO_COPY=1 "
 
         # Launch Apptainer container and execute the script file
         apptainer_cmd = (

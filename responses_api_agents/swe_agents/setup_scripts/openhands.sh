@@ -50,15 +50,24 @@ mamba install -y --override-channels conda-forge::python=3.12 conda-forge::nodej
 $miniforge_dir/bin/python -m pip install -q 'packaging==26.0'
 
 # Install jq as a static binary (avoid conda solver changing other package versions)
-if [ ! -f "$miniforge_dir/bin/jq" ]; then
-    echo "Installing jq static binary..."
-    curl -fsSL https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-linux-amd64 -o "$miniforge_dir/bin/jq"
+case "$(uname -m)" in
+    x86_64) jq_arch=amd64 ;;
+    aarch64 | arm64) jq_arch=arm64 ;;
+    *) echo "Unsupported machine for jq: $(uname -m)" >&2; exit 1 ;;
+esac
+# This binary is also copied into the SWE container, so a wrong arch is not a
+# download-time error: jq then fails with "Exec format error" inside the
+# sandbox, the entry script's instance lookup returns nothing, and its `exit 1`
+# kills the shell that sourced it — visible only as an agent timeout.
+if [ ! -f "$miniforge_dir/bin/jq" ] || ! "$miniforge_dir/bin/jq" --version >/dev/null 2>&1; then
+    echo "Installing jq static binary for $jq_arch..."
+    curl -fsSL "https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-linux-$jq_arch" -o "$miniforge_dir/bin/jq"
     chmod +x "$miniforge_dir/bin/jq"
 fi
 
 echo "Verifying jq installation..."
 which jq
-jq --version || true
+jq --version
 
 
 # Verify installations
