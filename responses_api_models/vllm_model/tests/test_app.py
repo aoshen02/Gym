@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import os
 from typing import Any, Union
 from unittest.mock import AsyncMock, MagicMock
 
@@ -1521,64 +1522,128 @@ class TestApp:
 
         server._clients = [client_1, client_2]
 
-        # Test first query by client 1 goes to underlying client 1
-        client_1 = TestClient(app)
-        response_1_1 = client_1.post(
-            "/v1/responses",
-            json=request_body.model_dump(exclude_unset=True, mode="json"),
-        )
-        assert response_1_1.status_code == 200
-        data = response_1_1.json()
-        assert data["output"][0]["content"][0]["text"] == "1"
+        # Endpoint choice is a stable hash of the session id, not a counter, so
+        # every uvicorn worker places a session identically. Sessions here get
+        # random ids, so which endpoint any one of them lands on is not fixed --
+        # what must hold is that a session never moves, and that the hash does
+        # spread sessions over both endpoints.
+        def ask(http_client: TestClient) -> str:
+            response = http_client.post(
+                "/v1/responses",
+                json=request_body.model_dump(exclude_unset=True, mode="json"),
+            )
+            assert response.status_code == 200
+            return response.json()["output"][0]["content"][0]["text"]
 
-        # Test first query by client 2 goes to underlying client 2 (round robin)
-        client_2 = TestClient(app)
-        response_2_1 = client_2.post(
-            "/v1/responses",
-            json=request_body.model_dump(exclude_unset=True, mode="json"),
-        )
-        assert response_2_1.status_code == 200
-        data = response_2_1.json()
-        assert data["output"][0]["content"][0]["text"] == "2"
+        # TestClient propagates the response cookies, so each one is a session.
+        sessions = [TestClient(app) for _ in range(24)]
+        first = [ask(s) for s in sessions]
 
-        # Test first query by client 3 goes to underlying client 1 = 3 % 2 (round robin)
-        client_3 = TestClient(app)
-        response_3_1 = client_3.post(
-            "/v1/responses",
-            json=request_body.model_dump(exclude_unset=True, mode="json"),
-        )
-        assert response_3_1.status_code == 200
-        data = response_3_1.json()
-        assert data["output"][0]["content"][0]["text"] == "1"
+        # Stickiness: a second turn on the same session hits the same endpoint.
+        # Interleaved rather than in order, to catch any ordering effect.
+        for http_client, expected in zip(reversed(sessions), reversed(first)):
+            assert ask(http_client) == expected
 
-        # Test second query by client 1 goes to the same underlying client 1 (not round robin since we've called it before)
-        # Here, we assume that TestClient will extract and propogate the response cookies
-        response_1_2 = client_1.post(
-            "/v1/responses",
-            json=request_body.model_dump(exclude_unset=True, mode="json"),
-        )
-        assert response_1_2.status_code == 200
-        data = response_1_2.json()
-        assert data["output"][0]["content"][0]["text"] == "1"
+        # Spread: 24 sessions all landing on one endpoint would mean the hash is
+        # not being consulted at all (p < 1e-7 if it is).
+        assert set(first) == {"1", "2"}
 
-        # Test second query by client 3 goes to the same underlying client 1 (not round robin since we've called it before)
-        # We do this out of order as 1 -> 3 -> 2 instead of 1 -> 2 -> 3 to test any ordering effects.
-        response_3_2 = client_3.post(
-            "/v1/responses",
-            json=request_body.model_dump(exclude_unset=True, mode="json"),
+    def _routing_server(self, **overrides) -> VLLMModel:
+        config = VLLMModelConfig(
+            host="0.0.0.0",
+            port=8081,
+            base_url=["http://vllm-a/v1", "http://vllm-b/v1"],
+            api_key="dummy_key",  # pragma: allowlist secret
+            model="dummy_model",
+            entrypoint="",
+            name="",
+            return_token_id_information=False,
+            uses_reasoning_parser=False,
+            **overrides,
         )
-        assert response_3_2.status_code == 200
-        data = response_3_2.json()
-        assert data["output"][0]["content"][0]["text"] == "1"
+        return VLLMModel(config=config, server_client=MagicMock(spec=ServerClient, global_config_dict={}))
 
-        # Test second query by client 2 goes to the same underlying client 2
-        response_2_2 = client_2.post(
-            "/v1/responses",
-            json=request_body.model_dump(exclude_unset=True, mode="json"),
+    @staticmethod
+    def _request(session_id: str) -> MagicMock:
+        request = MagicMock()
+        request.session = {nemo_gym.server_utils.SESSION_ID_KEY: session_id}
+        return request
+
+    def test_session_placement_is_stable_across_processes(self):
+        """Placement must be reproducible from the session id alone.
+
+        vllm_model runs several uvicorn workers that share no memory; the old
+        counter placed a session differently in each of them, which is what broke
+        prefix-cache affinity at num_workers > 1. These are fixed vectors rather
+        than a same-process comparison, because Python's own ``hash()`` is salted
+        per process -- it would satisfy any self-consistency check while still
+        sending the same session to different endpoints in different workers.
+        """
+        server = self._routing_server()
+        assert [server._endpoint_index(f"session-{i}") for i in range(4)] == [1, 0, 1, 1]
+
+    def test_session_affinity_header_is_per_session_not_per_endpoint(self):
+        """Two sessions sharing an endpoint must still carry their own ids.
+
+        The client cache is keyed by endpoint, so a session id cached inside it
+        would leak from whichever session filled that slot first.
+        """
+        server = self._routing_server(session_affinity_header="X-Session-ID")
+        # Both hash onto endpoint 0; see the fixed vectors above.
+        first = server._resolve_client(self._request("session-1"))
+        second = server._resolve_client(self._request("session-5"))
+        assert server._endpoint_index("session-1") == server._endpoint_index("session-5")
+        assert first.default_headers["X-Session-ID"] == "session-1"
+        assert second.default_headers["X-Session-ID"] == "session-5"
+
+    def test_group_header_appears_only_while_the_sentinel_exists(self, tmp_path, monkeypatch: MonkeyPatch):
+        sentinel = tmp_path / "tail_route.on"
+        monkeypatch.setenv("NEMO_GYM_TAIL_ROUTE_SENTINEL", str(sentinel))
+        monkeypatch.setenv("NEMO_GYM_TAIL_ROUTE_GROUP", "low_latency")
+        server = self._routing_server(
+            session_affinity_header="X-Session-ID", worker_group_header="X-Worker-Group"
         )
-        assert response_2_2.status_code == 200
-        data = response_2_2.json()
-        assert data["output"][0]["content"][0]["text"] == "2"
+
+        before = server._resolve_client(self._request("s"))
+        assert "X-Worker-Group" not in before.default_headers
+
+        sentinel.write_text("1")
+        steered = server._resolve_client(self._request("s"))
+        assert steered.default_headers["X-Worker-Group"] == "low_latency"
+        # Steering must not cost the session its affinity, and must not move it:
+        # the router does the moving, off the group label.
+        assert steered.default_headers["X-Session-ID"] == "s"
+        assert steered.base_url == before.base_url
+
+        sentinel.unlink()
+        after = server._resolve_client(self._request("s"))
+        assert "X-Worker-Group" not in after.default_headers
+        assert after.base_url == before.base_url
+
+    def test_client_cache_is_bounded_by_endpoints_not_sessions(self, tmp_path, monkeypatch: MonkeyPatch):
+        monkeypatch.setenv("NEMO_GYM_TAIL_ROUTE_SENTINEL", str(tmp_path / "absent"))
+        server = self._routing_server(session_affinity_header="X-Session-ID")
+        for i in range(500):
+            server._resolve_client(self._request(f"session-{i}"))
+        assert len(server._client_cache) <= len(server._clients)
+
+    def test_colliding_header_names_are_rejected(self):
+        with raises(ValueError, match="must differ"):
+            self._routing_server(
+                session_affinity_header="X-Route", worker_group_header="x-route"
+            )
+
+    def test_unreadable_sentinel_is_not_treated_as_absent(self, tmp_path, monkeypatch: MonkeyPatch):
+        """A broken path must fail loudly, not quietly disable steering."""
+        monkeypatch.setenv("NEMO_GYM_TAIL_ROUTE_SENTINEL", str(tmp_path / "x"))
+        server = self._routing_server(worker_group_header="X-Worker-Group")
+
+        def boom(_path):
+            raise PermissionError("nope")
+
+        monkeypatch.setattr(os, "stat", boom)
+        with raises(RuntimeError, match="unreadable"):
+            server._tail_route_group()
 
     def test_responses_reasoning_parser(self, monkeypatch: MonkeyPatch):
         server = self._setup_server(monkeypatch)

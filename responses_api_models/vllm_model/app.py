@@ -13,8 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import base64
+import hashlib
 import json
 import os
+import re
 from copy import deepcopy
 from time import time
 from typing import Any, ClassVar, Dict, List, Optional, Union
@@ -45,6 +47,10 @@ from nemo_gym.responses_converter import (
 from nemo_gym.server_utils import SESSION_ID_KEY, is_nemo_gym_fastapi_entrypoint
 
 
+# RFC 9110 field-name: a non-empty token.
+_HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+
+
 class VLLMModelConfig(BaseResponsesAPIModelConfig):
     base_url: Union[str, List[str]]
     api_key: str
@@ -70,6 +76,15 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     session_affinity_header: Optional[str] = Field(
         default=None,
         description="Header used to forward the NeMo Gym session ID to an upstream router.",
+    )
+    worker_group_header: Optional[str] = Field(
+        default=None,
+        description=(
+            "Header naming the upstream worker group a request should be confined "
+            "to. Only sent while the trainer has signalled the tail of a rollout "
+            "step, via the sentinel file in NEMO_GYM_TAIL_ROUTE_SENTINEL. Unset "
+            "disables the feature."
+        ),
     )
     # Optional prefix for resolving relative ``metadata.audio_path`` (or
     # entries in ``metadata.audio_paths``) against. Absolute paths are used
@@ -102,6 +117,7 @@ class VLLMModel(SimpleResponsesAPIModel):
         return super().model_post_init(context)
 
     def _post_init(self) -> None:
+        self._validate_routing_headers()
         self._clients = [
             NeMoGymAsyncOpenAI(
                 base_url=base_url,
@@ -111,7 +127,8 @@ class VLLMModel(SimpleResponsesAPIModel):
             for base_url in self.config.base_url
         ]
 
-        self._session_id_to_client: Dict[str, NeMoGymAsyncOpenAI] = dict()
+        # Bounded by endpoints x groups, see _resolve_client.
+        self._client_cache: Dict[tuple[int, Optional[str]], NeMoGymAsyncOpenAI] = dict()
 
         self._converter = self.get_converter()
 
@@ -526,22 +543,106 @@ class VLLMModel(SimpleResponsesAPIModel):
             ],
         )
 
+    def _validate_routing_headers(self) -> None:
+        """Reject header names that would cancel each other out.
+
+        Both headers are written into the same mapping, so a collision silently
+        drops one of them -- and the one that loses is the session id, which
+        takes prefix-cache affinity with it.
+        """
+        for field in ("session_affinity_header", "worker_group_header"):
+            name = getattr(self.config, field)
+            # A blank name is not "unset": it survives the `if n` guards below and
+            # then goes out as an illegal header, failing every request.
+            if name is not None and not _HEADER_NAME.fullmatch(name):
+                raise ValueError(f"{field}={name!r} is not a valid HTTP header name")
+        names = [
+            n.lower()
+            for n in (
+                self.config.session_affinity_header,
+                self.config.worker_group_header,
+            )
+            if n
+        ]
+        if len(names) != len(set(names)):
+            raise ValueError(
+                "session_affinity_header and worker_group_header must differ, "
+                f"both are {names[0]!r}"
+            )
+        base = {k.lower() for k in self.config.default_headers}
+        clash = base & set(names)
+        if clash:
+            raise ValueError(
+                f"default_headers already sets {sorted(clash)}, which routing "
+                "owns; requests would carry it even with steering off"
+            )
+
+    def _tail_route_group(self) -> Optional[str]:
+        """The group to steer to right now, or None.
+
+        The trainer owns the decision and publishes it as a sentinel file: this
+        model server runs several uvicorn workers that share no memory, so a
+        server-side switch would only ever flip in one of them. Presence of the
+        file is the whole protocol; the stat is on a page-cached path.
+        """
+        if self.config.worker_group_header is None:
+            return None
+        sentinel = os.environ.get("NEMO_GYM_TAIL_ROUTE_SENTINEL")
+        if not sentinel:
+            return None
+        try:
+            os.stat(sentinel)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            # Anything other than "not there yet" is a broken deployment, not a
+            # signal to keep steering off: silently swallowing it is how a
+            # misconfigured path turns into "the feature just does nothing".
+            raise RuntimeError(
+                f"tail-route sentinel {sentinel!r} is unreadable: {exc}"
+            ) from exc
+        return os.environ.get("NEMO_GYM_TAIL_ROUTE_GROUP", "low_latency")
+
+    def _endpoint_index(self, session_id: str) -> int:
+        """Stable endpoint for a session, identical in every uvicorn worker.
+
+        The workers share no memory, so a counter would place the same session
+        differently in each of them.
+        """
+        digest = hashlib.sha256(session_id.encode("utf-8")).digest()
+        return int.from_bytes(digest[:8], byteorder="big") % len(self._clients)
+
     def _resolve_client(self, request: Request) -> NeMoGymAsyncOpenAI:
         session_id = request.session[SESSION_ID_KEY]
-        if session_id not in self._session_id_to_client:
-            # There is probably a better way to select the endpoint for this request. But this will do for now.
-            client_idx = len(self._session_id_to_client) % len(self._clients)
+        tail_group = self._tail_route_group()
+        client_idx = self._endpoint_index(session_id)
+        # Keyed by endpoint, not by session: placement is already a pure function
+        # of the session id, so all the cache saves is rebuilding the headers --
+        # and a session-keyed cache would grow without bound. The group is part
+        # of the key so a session seen before the flip stops reusing a client
+        # that carries no group header.
+        cache_key = (client_idx, tail_group)
+        if cache_key not in self._client_cache:
             client = self._clients[client_idx]
-            if self.config.session_affinity_header is not None:
+            extra_headers: dict[str, str] = {}
+            if tail_group is not None:
+                extra_headers[self.config.worker_group_header] = tail_group
+            if extra_headers:
                 client = client.model_copy(
-                    update={
-                        "default_headers": client.default_headers
-                        | {self.config.session_affinity_header: session_id}
-                    }
+                    update={"default_headers": client.default_headers | extra_headers}
                 )
-            self._session_id_to_client[session_id] = client
-        client = self._session_id_to_client[session_id]
+            self._client_cache[cache_key] = client
+        client = self._client_cache[cache_key]
 
+        # The session id differs per request, so it cannot live in the cached
+        # client's default headers.
+        if self.config.session_affinity_header is not None:
+            client = client.model_copy(
+                update={
+                    "default_headers": client.default_headers
+                    | {self.config.session_affinity_header: session_id}
+                }
+            )
         return client
 
 
